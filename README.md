@@ -74,32 +74,6 @@ cargo build --release
 
 ## 📋 Planned features
 
-HEAD
-```text
-.
-├── README.md
-├── HOW_IT_WORKS.md
-├── Screenshots/
-│   └── Screenshot.png
-├── app/
-│   ├── Cargo.toml
-│   ├── build.rs
-│   ├── build-targets.sh
-│   ├── kindle-scribe-nbk-exporter      # Precompiled Linux x86_64 binary
-│   ├── kindle-scribe-nbk-exporter.exe  # Precompiled Windows x86_64 executable
-│   └── src/
-│       ├── main.rs
-│       ├── ui.rs
-│       ├── mtp.rs
-│       ├── nbk.rs
-│       ├── ion.rs
-│       ├── pdf.rs
-│       ├── pdf_bg.rs
-│       ├── model.rs
-│       ├── debug.rs
-│       └── template_render.rs
-```
-=======
 - [ ] Ability to change notes (Delete pages, reorder pages, remove documents) straight from the app
 - [ ] Auto sync notes to a given directory on the PC
 - [ ] OCR detection: Recognize text
