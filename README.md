@@ -72,8 +72,9 @@ cargo build --release
 
 ---
 
-## 📁 Repository Structure
+## 📋 Planned features
 
+HEAD
 ```text
 .
 ├── README.md
@@ -98,3 +99,14 @@ cargo build --release
 │       ├── debug.rs
 │       └── template_render.rs
 ```
+=======
+- [ ] Ability to change notes (Delete pages, reorder pages, remove documents) straight from the app
+- [ ] Auto sync notes to a given directory on the PC
+- [ ] OCR detection: Recognize text
+- [ ] App optimisation
+
+---
+
+## Technical
+
+If you are curious how the programm works you can read [this document](HOW_IT_WORKS)

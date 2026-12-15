@@ -2,6 +2,7 @@
 /app/target/
 **/target/
 target/
+.gitignore
 
 # Local logs and session metadata
 build-activity.log
