@@ -107,6 +107,12 @@ HEAD
 
 ---
 
+## Important notice
+
+Currently I own only a black and white edition of the Kindle Scribe (3rd gen). I cannot guarantee if colors are going to work when exporting using the colorsoft one
+
+---
+
 ## Technical
 
 If you are curious how the programm works you can read [this document](HOW_IT_WORKS)
