@@ -1,0 +1,18 @@
+# Rust build artifacts
+/app/target/
+**/target/
+target/
+
+# Local logs and session metadata
+build-activity.log
+transcript.json
+usage.json
+questions.json
+inbox/
+investigation.cany/
+
+# OS / Editor files
+.DS_Store
+*.swp
+*.tmp
+/tmp/

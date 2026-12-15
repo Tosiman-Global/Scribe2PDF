@@ -1,0 +1,8 @@
+[alias]
+build-linux = "build --release --target x86_64-unknown-linux-gnu"
+check-win = "check --target x86_64-pc-windows-gnu --no-default-features"
+build-win-native = "build --release --target x86_64-pc-windows-msvc"
+check-mac-arm64 = "check --target aarch64-apple-darwin --no-default-features"
+check-mac-x64 = "check --target x86_64-apple-darwin --no-default-features"
+build-mac-arm64 = "build --release --target aarch64-apple-darwin"
+build-mac-x64 = "build --release --target x86_64-apple-darwin"

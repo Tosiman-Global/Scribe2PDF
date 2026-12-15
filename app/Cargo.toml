@@ -1,0 +1,35 @@
+[package]
+name = "kindle-scribe-nbk-exporter"
+version = "0.1.0"
+edition = "2021"
+description = "Read Amazon Kindle Scribe (3rd Gen) .nbk notebooks via MTP and export to vector PDF"
+
+[features]
+default = ["sqlite-bundled"]
+sqlite-bundled = ["dep:rusqlite"]
+
+[dependencies]
+egui = "0.29"
+flate2 = "1.0"
+png = "0.18"
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_Devices_PortableDevices",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
