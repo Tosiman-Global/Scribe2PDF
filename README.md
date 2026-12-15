@@ -1,6 +1,8 @@
 # Kindle Scribe Notebook PDF Converter
 
-A compiled native Rust desktop tool converting proprietary Amazon Kindle Scribe (3rd generation) .nbk files from mtp:/Kindle Scribe/Internal Storage/.notebooks into crisp vector .pdf documents.
+![Kindle Scribe Notebook Studio Application Preview](Screenshots/Screenshot.png)
+
+A compiled native Rust desktop tool converting proprietary Amazon Kindle Scribe (3rd generation) .nbk files from `mtp:/Kindle Scribe/Internal Storage/.notebooks` into crisp vector `.pdf` documents.
 Compiled Native Executable
 
 Run the compiled Linux desktop application directly (no web browser or Python environment required):
