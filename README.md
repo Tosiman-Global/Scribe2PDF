@@ -97,5 +97,4 @@ cargo build --release
 │       ├── model.rs
 │       ├── debug.rs
 │       └── template_render.rs
-└── reference/
 ```
