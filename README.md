@@ -1,52 +1,101 @@
-# Kindle Scribe Notebook PDF Converter
+# Kindle Scribe Notebook PDF Converter (Scribe2PDF)
 
 ![Kindle Scribe Notebook Studio Application Preview](Screenshots/Screenshot.png)
 
-A compiled native Rust desktop tool converting proprietary Amazon Kindle Scribe (3rd generation) .nbk files from `mtp:/Kindle Scribe/Internal Storage/.notebooks` into crisp vector `.pdf` documents.
-Compiled Native Executable
+A native Rust desktop GUI and CLI tool for converting proprietary Amazon Kindle Scribe (3rd generation) `.nbk` notebook files directly into crisp, vector PDF documents.
 
-Run the compiled Linux desktop application directly (no web browser or Python environment required):
+---
 
-$$ ./kindle-scribe-nbk-exporter $$
+## 🚀 Precompiled Binaries / Downloads
 
-Supported input
+Precompiled standalone executables are included in this repository and on the [GitHub Releases](https://github.com/Tosiman-Global/Scribe2PDF/releases) page. No Rust compiler, web browser, or Python environment is required to run them.
 
-    Connected Kindle Scribe via MTP: mtp:/Kindle Scribe/Internal Storage/.notebooks/<UUID>!!PDOC!!notebook/nbk
-    Local hidden .notebooks directories or standalone nbk / .nbk SQLite KDF files
+| Platform | Executable Path | Description |
+| :--- | :--- | :--- |
+| **Linux (x86_64)** | [`./app/kindle-scribe-nbk-exporter`](./app/kindle-scribe-nbk-exporter) | Standalone Linux desktop binary |
+| **Windows (x86_64)** | [`./app/kindle-scribe-nbk-exporter.exe`](./app/kindle-scribe-nbk-exporter.exe) | Standalone Windows `.exe` application |
 
-Features
+### Running the Executable
 
-- Visual Paper-Template Greeting Shelf: Greets you on launch with miniature rendered paper templates and handwritten strokes from your Kindle Scribe.
-- Native Save File Dialog: Prompts where to save the exported .pdf file when clicking Export as PDF….
-- Pure-Rust KDF + Ion Engine: Bundled SQLite 3 + Binary Amazon Ion 1.0 + KFX YJ_symbols parser (replaces external Python kfxlib plugin).
-- Vector PDF 1.7 Output: Converts 2520 PPI sub-pixel stroke coordinates to 72 DPI PDF points with 20% opacity highlighters and 10 paper templates.
-- Ability to export notes that re taken on PDF's
+#### Linux
+```bash
+# Make executable and launch GUI
+chmod +x ./app/kindle-scribe-nbk-exporter
+./app/kindle-scribe-nbk-exporter
+```
 
-## Usage
-GUI Mode (recommended for beginners)
+#### Windows
+Double-click `kindle-scribe-nbk-exporter.exe` inside the `app/` folder or run from Command Prompt:
+```cmd
+.\app\kindle-scribe-nbk-exporter.exe
+```
 
-./kindle-scribe-nbk-exporter
+---
 
-Command-Line Interface (CLI)
+## ✨ Features
 
-./target/release/kindle-scribe-nbk-exporter --list "mtp:/Kindle Scribe/Internal Storage/"
-./target/release/kindle-scribe-nbk-exporter --export input.nbk output.pdf
+- **Visual Paper-Template Greeting Shelf**: Renders notebook thumbnails showing actual handwritten Scribe strokes and warm paper templates.
+- **Pure-Rust KDF + Ion Engine**: Integrated SQLite 3 + Binary Amazon Ion 1.0 + KFX `YJ_symbols` parser.
+- **Vector PDF 1.7 Export**: Converts 2520 PPI sub-pixel stroke coordinates to 72 DPI PDF points with calligraphic Fountain Pen strokes, 20% opacity highlighters/markers, and 10 paper background templates.
+- **PDF Annotation Support (`PDOC`)**: Renders strokes directly over original PDFs for notes taken on PDF documents.
+- **Settings & Marker Controls**: In-app settings menu (Material Icon `\u{e8b8}`) with configurable export directory, template opacity slider, and a toggle to remove grey marker/highlighter indications on export.
+- **Terminal Debugging Output**: Automatic timestamped debug logging (`[DEBUG +0.001s] [NBK] ...`) when run from a terminal (with `--debug` / `-v` and `--quiet` / `-q` controls).
 
-NBK File Structure
+---
 
-Each Kindle Scribe notebook directory contains an SQLite 3 KDF database named nbk alongside nbk-journal, storing binary Amazon Ion fragments and 2520 PPI stroke media blobs.
-Directory Structure
+## 💻 Command-Line Interface (CLI)
 
-app/
-├── Cargo.toml
-├── kindle-scribe-nbk-exporter
-└── src/
-    ├── main.rs
-    ├── ui.rs
-    ├── mtp.rs
-    ├── nbk.rs
-    ├── ion.rs
-    ├── yj_symbols.rs
-    ├── template_render.rs
-    ├── pdf.rs
-    └── dialogs.rs
+```bash
+# List all notebooks on connected Kindle or local folder
+./app/kindle-scribe-nbk-exporter --list "mtp:/Kindle Scribe/Internal Storage/"
+
+# Export a single notebook or folder to PDF
+./app/kindle-scribe-nbk-exporter --export input.nbk output.pdf
+
+# Export to PDF without highlighter/marker indications
+./app/kindle-scribe-nbk-exporter --export input.nbk output.pdf --no-markers
+```
+
+---
+
+## 🛠️ Building From Source
+
+```bash
+cd app
+
+# Build native Linux release binary
+cargo build --release
+
+# Build both Linux and Windows .exe release binaries
+./build-targets.sh
+```
+
+---
+
+## 📁 Repository Structure
+
+```text
+.
+├── README.md
+├── HOW_IT_WORKS.md
+├── Screenshots/
+│   └── Screenshot.png
+├── app/
+│   ├── Cargo.toml
+│   ├── build.rs
+│   ├── build-targets.sh
+│   ├── kindle-scribe-nbk-exporter      # Precompiled Linux x86_64 binary
+│   ├── kindle-scribe-nbk-exporter.exe  # Precompiled Windows x86_64 executable
+│   └── src/
+│       ├── main.rs
+│       ├── ui.rs
+│       ├── mtp.rs
+│       ├── nbk.rs
+│       ├── ion.rs
+│       ├── pdf.rs
+│       ├── pdf_bg.rs
+│       ├── model.rs
+│       ├── debug.rs
+│       └── template_render.rs
+└── reference/
+```
