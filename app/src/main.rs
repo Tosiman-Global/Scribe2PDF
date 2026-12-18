@@ -256,6 +256,7 @@ mod tests {
                     height: DEFAULT_PAGE_HEIGHT,
                     template: Some(PaperTemplate::Cornell),
                     embedded_template: None,
+                    pdf_overlay_rect_pct: None,
                     strokes: vec![
                         Stroke {
                             tool: PenTool::Highlighter,
@@ -288,6 +289,7 @@ mod tests {
                     height: DEFAULT_PAGE_HEIGHT,
                     template: Some(PaperTemplate::SquareGrid),
                     embedded_template: None,
+                    pdf_overlay_rect_pct: None,
                     strokes: vec![Stroke {
                         tool: PenTool::Marker,
                         color: StrokeColor::BLUE,
@@ -404,6 +406,7 @@ mod tests {
                 height: DEFAULT_PAGE_HEIGHT,
                 template: Some(PaperTemplate::RuledMedium),
                 embedded_template: None,
+                pdf_overlay_rect_pct: None,
                 strokes: vec![Stroke {
                     tool: PenTool::Ballpoint,
                     color: StrokeColor::BLACK,
@@ -474,6 +477,7 @@ mod tests {
                 height: DEFAULT_PAGE_HEIGHT,
                 template: Some(PaperTemplate::SquareGrid),
                 embedded_template: None,
+                pdf_overlay_rect_pct: None,
                 strokes: vec![Stroke {
                     tool: PenTool::FountainPen,
                     color: StrokeColor::BLUE,
@@ -559,6 +563,7 @@ mod tests {
                 height: DEFAULT_PAGE_HEIGHT,
                 template: Some(PaperTemplate::RuledMedium),
                 embedded_template: None,
+                pdf_overlay_rect_pct: None,
                 strokes: vec![Stroke {
                     tool: PenTool::Ballpoint,
                     color: StrokeColor::BLACK,
@@ -618,6 +623,7 @@ mod tests {
                     height: DEFAULT_PAGE_HEIGHT,
                     template: None,
                     embedded_template: None,
+                    pdf_overlay_rect_pct: None,
                     strokes: if p == 0 {
                         vec![stroke.clone(); strokes_on_first]
                     } else {
@@ -687,6 +693,30 @@ mod tests {
         );
         assert!(!ruled.lines.is_empty());
         assert!(ruled.lines.iter().all(|l| l.x1 == 0.0 && (l.x2 - DEFAULT_PAGE_WIDTH).abs() < 1.0));
+    }
+
+    #[test]
+    fn test_real_reference_vfo_pdf_overlay_rect_pct() {
+        use std::path::Path;
+        let nbk_path = Path::new("../reference/nbk");
+        let pdf_path = Path::new("../reference/VFO_R1_2026.pdf");
+        if !nbk_path.exists() || !pdf_path.exists() {
+            return;
+        }
+        let mut doc = crate::nbk::read_nbk_notebook(nbk_path, None).unwrap();
+        assert_eq!(doc.pages.len(), 4);
+        assert!(doc.pages[1].pdf_overlay_rect_pct.is_some());
+        let [lp, tp, wp, hp] = doc.pages[1].pdf_overlay_rect_pct.unwrap();
+        assert!((lp - (-3.0353)).abs() < 0.01);
+        assert!(tp.abs() < 0.01);
+        assert!((wp - 99.3411).abs() < 0.01);
+        assert!((hp - 93.6556).abs() < 0.01);
+
+        doc.is_pdf_annotation = true;
+        doc.attached_pdf_path = Some(pdf_path.to_path_buf());
+        let out_bytes =
+            crate::pdf::render_notebook_pdf_bytes(&doc, PdfExportOptions::default()).unwrap();
+        assert!(out_bytes.starts_with(b"%PDF-"));
     }
 
     #[test]
@@ -981,6 +1011,7 @@ mod tests {
                 height: DEFAULT_PAGE_HEIGHT,
                 template: None,
                 embedded_template: None,
+                pdf_overlay_rect_pct: None,
                 strokes: Vec::new(),
             }],
             modified_label: "2026-12-06".to_string(),
@@ -1051,6 +1082,7 @@ mod tests {
                     height: DEFAULT_PAGE_HEIGHT,
                     template: Some(PaperTemplate::RuledMedium),
                     embedded_template: None,
+                    pdf_overlay_rect_pct: None,
                     strokes: Vec::new(),
                 },
                 NotebookPage {
@@ -1059,6 +1091,7 @@ mod tests {
                     height: DEFAULT_PAGE_HEIGHT,
                     template: Some(PaperTemplate::SquareGrid),
                     embedded_template: None,
+                    pdf_overlay_rect_pct: None,
                     strokes: Vec::new(),
                 },
             ],

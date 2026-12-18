@@ -691,44 +691,66 @@ pub fn build_pdf_index_windows_wpd(
         return index;
     };
 
-    let top_entries = list_wpd_children(&content, &props, &keys, documents_object_id);
+    // BFS up to depth 5 inside `documents_object_id` so subfolders like `documents/Books/doc.pdf` work
+    let mut pdf_by_parent_and_stem: HashMap<(String, String), (String, String)> = HashMap::new();
     let mut pdf_by_stem: HashMap<String, (String, String)> = HashMap::new();
-    let mut candidate_folders: Vec<WpdChildEntry> = Vec::new();
-    for e in top_entries {
-        if !e.is_folder && e.name.to_ascii_lowercase().ends_with(".pdf") {
-            let stem = strip_kindle_doc_folder_suffix(&e.name).to_ascii_lowercase();
-            pdf_by_stem.insert(stem, (e.name, e.object_id));
-        } else if e.is_folder {
-            candidate_folders.push(e);
+    let mut pdoc_folders: Vec<(String, String, Vec<String>, Option<(String, String)>)> = Vec::new();
+    let mut queue: Vec<(String, String, String, usize)> = vec![(
+        String::new(),
+        documents_object_id.to_string(),
+        "documents".to_string(),
+        0,
+    )];
+
+    while let Some((parent_id, dir_id, dir_name, depth)) = queue.pop() {
+        if depth > 5 {
+            continue;
+        }
+        let entries = list_wpd_children(&content, &props, &keys, &dir_id);
+        let mut found_pids = Vec::new();
+        let mut folder_pdf: Option<(String, String)> = None;
+
+        for e in entries {
+            if let Some(pid) = extract_pdoc_id_from_name(&e.name) {
+                let pid_l = pid.to_ascii_lowercase();
+                if needed_ids.contains(&pid_l) {
+                    found_pids.push(pid_l);
+                }
+            }
+            if !e.is_folder && e.name.to_ascii_lowercase().ends_with(".pdf") {
+                let stem = strip_kindle_doc_folder_suffix(&e.name).to_ascii_lowercase();
+                pdf_by_parent_and_stem.insert(
+                    (dir_id.clone(), stem.clone()),
+                    (e.name.clone(), e.object_id.clone()),
+                );
+                pdf_by_stem
+                    .entry(stem)
+                    .or_insert_with(|| (e.name.clone(), e.object_id.clone()));
+                if folder_pdf.is_none() {
+                    folder_pdf = Some((e.name, e.object_id));
+                }
+            } else if e.is_folder && depth < 5 {
+                queue.push((dir_id.clone(), e.object_id, e.name, depth + 1));
+            }
+        }
+
+        if !found_pids.is_empty() {
+            pdoc_folders.push((parent_id, dir_name, found_pids, folder_pdf));
         }
     }
 
     let pdf_cache_dir = cache_root.join("documents");
     let _ = fs::create_dir_all(&pdf_cache_dir);
 
-    for folder in candidate_folders {
-        let sub = list_wpd_children(&content, &props, &keys, &folder.object_id);
-        let mut found_pids = Vec::new();
-        let mut folder_pdf: Option<(String, String)> = None;
-        for s in sub {
-            if let Some(pid) = extract_pdoc_id_from_name(&s.name) {
-                let pid_l = pid.to_ascii_lowercase();
-                if needed_ids.contains(&pid_l) {
-                    found_pids.push(pid_l);
-                }
-            }
-            if !s.is_folder && s.name.to_ascii_lowercase().ends_with(".pdf") && folder_pdf.is_none()
-            {
-                folder_pdf = Some((s.name, s.object_id));
-            }
-        }
-        if found_pids.is_empty() {
-            continue;
-        }
-        let target_pdf = folder_pdf.or_else(|| {
-            let clean_stem = strip_kindle_doc_folder_suffix(&folder.name).to_ascii_lowercase();
-            pdf_by_stem.get(&clean_stem).cloned()
-        });
+    for (parent_id, folder_name, found_pids, folder_pdf) in pdoc_folders {
+        let clean_stem = strip_kindle_doc_folder_suffix(&folder_name).to_ascii_lowercase();
+        let target_pdf = folder_pdf
+            .or_else(|| {
+                pdf_by_parent_and_stem
+                    .get(&(parent_id, clean_stem.clone()))
+                    .cloned()
+            })
+            .or_else(|| pdf_by_stem.get(&clean_stem).cloned());
         if let Some((pdf_name, pdf_obj_id)) = target_pdf {
             let local_pdf = pdf_cache_dir.join(sanitize_filename(&pdf_name));
             for pid_l in found_pids {

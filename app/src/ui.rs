@@ -2053,7 +2053,7 @@ impl KindleScribeApp {
                         }
                         NoteCategoryFilter::PdfAnnotations => {
                             if self.only_with_matching_pdf && pdf_annot_count > 0 && query.is_empty() && !self.only_with_strokes {
-                                "No PDF annotations with a matching PDF found (uncheck \"Only notes with matching PDF\" in Filter to view all)."
+                                "No PDF annotations with a matching PDF found.\nTip: Close the PDF or sleep/wake your Kindle to flush its .sdr folder, or uncheck \"Only notes with matching PDF\" in Filter."
                             } else if !query.is_empty() || self.only_with_strokes || self.only_with_matching_pdf {
                                 "No PDF annotations match your search or filter."
                             } else {
@@ -4432,9 +4432,22 @@ fn paint_notebook_sheet_with_bg(
     );
     let sx = rect.width() / page.width.max(1.0);
     let sy = rect.height() / page.height.max(1.0);
-    let scale = sx.min(sy);
+    let (lp, tp, wp, hp) = if pdf_bg_tex.is_some() {
+        if let Some([l, t, w, h]) = page.pdf_overlay_rect_pct {
+            (l, t, w, h)
+        } else {
+            (0.0, 0.0, 100.0, 100.0)
+        }
+    } else {
+        (0.0, 0.0, 100.0, 100.0)
+    };
+    let scale = (sx * (wp / 100.0)).min(sy * (hp / 100.0));
 
-    let map_pt = |x: f32, y: f32| -> Pos2 { Pos2::new(rect.min.x + x * sx, rect.min.y + y * sy) };
+    let map_pt = |x: f32, y: f32| -> Pos2 {
+        let u = (lp + (x / page.width.max(1.0)) * wp) / 100.0;
+        let v = (tp + (y / page.height.max(1.0)) * hp) / 100.0;
+        Pos2::new(rect.min.x + u * rect.width(), rect.min.y + v * rect.height())
+    };
 
     // 1. Vector Paper Template
     let tpl_op = template_opacity.clamp(0.0, 1.0);

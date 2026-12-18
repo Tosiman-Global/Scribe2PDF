@@ -916,11 +916,15 @@ fn assemble_notebook_from_fragments(
         let mut page_h = DEFAULT_PAGE_HEIGHT;
         let mut page_tpl: Option<PaperTemplate> = None;
         let mut page_tpl_id: Option<String> = None;
+        let mut pdf_overlay_rect_pct: Option<[f32; 4]> = None;
         let mut page_strokes: Vec<Stroke> = Vec::new();
         let mut referenced_ids: Vec<(String, Option<[f32; 6]>)> = Vec::new();
 
         for v in &sec_df.ion_values {
             extract_dimensions_from_ion(v, &symtab, &mut page_w, &mut page_h, true);
+            if pdf_overlay_rect_pct.is_none() {
+                pdf_overlay_rect_pct = extract_section_pdf_rect_pct(v, &symtab);
+            }
             if page_tpl_id.is_none() {
                 page_tpl_id = extract_template_id_ref(v, &symtab);
             }
@@ -1030,6 +1034,7 @@ fn assemble_notebook_from_fragments(
             height: page_h,
             template: page_tpl,
             embedded_template,
+            pdf_overlay_rect_pct,
             strokes: page_strokes,
         });
     }
@@ -1087,6 +1092,7 @@ fn assemble_notebook_from_fragments(
                     height: ph,
                     template: None,
                     embedded_template: None,
+                    pdf_overlay_rect_pct: None,
                     strokes: frag_strokes,
                 });
             }
@@ -1101,6 +1107,7 @@ fn assemble_notebook_from_fragments(
             height: DEFAULT_PAGE_HEIGHT,
             template: detected_template,
             embedded_template: None,
+            pdf_overlay_rect_pct: None,
             strokes: Vec::new(),
         });
     }
@@ -1729,6 +1736,53 @@ fn collect_referenced_story_and_resource_ids_with_xform(
             }
         }
         _ => {}
+    }
+}
+
+fn extract_percent_unit_value(val: &IonValue, symtab: &SymbolTable) -> Option<f32> {
+    let fields = val.as_struct_fields()?;
+    let mut num: Option<f32> = None;
+    let mut is_pct = false;
+    for (fid, fval) in fields {
+        let fname = symtab.resolve(*fid);
+        if fname == "value" || fname == "$307" {
+            num = fval.as_f64().map(|v| v as f32);
+        } else if fname == "unit" || fname == "$306" {
+            if let Some(u) = fval.as_resolved_string(symtab) {
+                if u == "$314" || u == "%" || u.eq_ignore_ascii_case("percent") {
+                    is_pct = true;
+                }
+            }
+        }
+    }
+    if is_pct {
+        num
+    } else {
+        None
+    }
+}
+
+fn extract_section_pdf_rect_pct(val: &IonValue, symtab: &SymbolTable) -> Option<[f32; 4]> {
+    let fields = val.as_struct_fields()?;
+    let mut left: Option<f32> = None;
+    let mut top: Option<f32> = None;
+    let mut width: Option<f32> = None;
+    let mut height: Option<f32> = None;
+    for (fid, fval) in fields {
+        let fname = symtab.resolve(*fid).to_ascii_lowercase();
+        if fname == "left" || fname == "$59" {
+            left = extract_percent_unit_value(fval, symtab);
+        } else if fname == "top" || fname == "$58" {
+            top = extract_percent_unit_value(fval, symtab);
+        } else if fname == "width" || fname == "$56" {
+            width = extract_percent_unit_value(fval, symtab);
+        } else if fname == "height" || fname == "$57" {
+            height = extract_percent_unit_value(fval, symtab);
+        }
+    }
+    match (left, top, width, height) {
+        (Some(l), Some(t), Some(w), Some(h)) if w > 5.0 && h > 5.0 => Some([l, t, w, h]),
+        _ => None,
     }
 }
 

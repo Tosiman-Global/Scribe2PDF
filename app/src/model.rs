@@ -364,6 +364,9 @@ pub struct NotebookPage {
     pub height: f32,
     pub template: Option<PaperTemplate>,
     pub embedded_template: Option<TemplateGeometry>,
+    /// Optional `[left_pct, top_pct, width_pct, height_pct]` (`unit: $314` / `%`) mapping the
+    /// Scribe annotation canvas onto the underlying PDF page when annotating PDFs.
+    pub pdf_overlay_rect_pct: Option<[f32; 4]>,
     pub strokes: Vec<Stroke>,
 }
 
@@ -375,6 +378,7 @@ impl NotebookPage {
             height: DEFAULT_PAGE_HEIGHT,
             template: Some(template),
             embedded_template: None,
+            pdf_overlay_rect_pct: None,
             strokes: Vec::new(),
         }
     }

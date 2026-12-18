@@ -78,6 +78,7 @@ cargo build --release
 - [ ] Auto sync notes to a given directory on the PC
 - [ ] OCR detection: Recognize text
 - [ ] App optimisation
+- [ ] Ability to export notes that are written on pdf's 
 
 ---
 

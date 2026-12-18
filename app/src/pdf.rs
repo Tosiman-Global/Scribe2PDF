@@ -820,11 +820,12 @@ fn build_overlay_strokes_stream(
     for nb_page in nb_pages {
         let nw = nb_page.width.max(1.0);
         let nh = nb_page.height.max(1.0);
-        let scale_pt = ((bw / nw) + (bh / nh)) * 0.5;
+        let [lp, tp, wp, hp] = nb_page.pdf_overlay_rect_pct.unwrap_or([0.0, 0.0, 100.0, 100.0]);
+        let scale_pt = ((bw * (wp / 100.0) / nw) + (bh * (hp / 100.0) / nh)) * 0.5;
 
         let map_pt = |sx: f32, sy: f32| -> (f32, f32) {
-            let u = sx / nw;
-            let v = sy / nh;
+            let u = (lp + (sx / nw) * wp) / 100.0;
+            let v = (tp + (sy / nh) * hp) / 100.0;
             match rot {
                 90 => (bx + v * bw, by + u * bh),
                 180 => (bx + (1.0 - u) * bw, by + v * bh),

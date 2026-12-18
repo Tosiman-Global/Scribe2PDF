@@ -53,7 +53,7 @@ pub fn render_pdf_page_rgba(
             scale_to_px,
             pdftoppm_bin.display()
         );
-        let out = Command::new(&pdftoppm_bin)
+        let pdftoppm_res = Command::new(&pdftoppm_bin)
             .args([
                 "-png",
                 "-singlefile",
@@ -66,23 +66,101 @@ pub fn render_pdf_page_rgba(
             ])
             .arg(pdf_path)
             .arg(&prefix)
-            .output()
-            .map_err(|e| format!("Failed running pdftoppm: {e}"))?;
+            .output();
 
-        if !out.status.success() || !cached_png.is_file() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(format!(
-                "pdftoppm failed on '{}' page {}: {}",
-                pdf_path.display(),
-                page_num,
-                stderr.trim()
-            ));
+        let poppler_ok = matches!(&pdftoppm_res, Ok(out) if out.status.success() && cached_png.is_file());
+        if !poppler_ok {
+            #[cfg(windows)]
+            {
+                debug_log!(
+                    "PDF_BG",
+                    "pdftoppm unavailable/failed on Windows, falling back to Windows.Data.Pdf WinRT"
+                );
+                render_pdf_page_windows_winrt(pdf_path, page_num, scale_to_px, &cached_png)?;
+            }
+            #[cfg(not(windows))]
+            {
+                let err_msg = match pdftoppm_res {
+                    Ok(out) => format!(
+                        "pdftoppm failed on '{}' page {}: {}",
+                        pdf_path.display(),
+                        page_num,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                    Err(e) => format!("Failed running pdftoppm: {e}"),
+                };
+                debug_log!("PDF_BG", "{err_msg}");
+                return Err(err_msg);
+            }
         }
     }
 
     let png_bytes =
         fs::read(&cached_png).map_err(|e| format!("Cannot read rendered PNG: {e}"))?;
     decode_png_to_rgba(&png_bytes)
+}
+
+#[cfg(windows)]
+fn render_pdf_page_windows_winrt(
+    pdf_path: &Path,
+    page_1_based: usize,
+    scale_to_px: u32,
+    out_png: &Path,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let abs_pdf = fs::canonicalize(pdf_path).unwrap_or_else(|_| pdf_path.to_path_buf());
+    let pdf_escaped = abs_pdf.to_string_lossy().replace('\'', "''");
+    let out_escaped = out_png.to_string_lossy().replace('\'', "''");
+    let page_0 = page_1_based.saturating_sub(1);
+
+    let ps_script = format!(
+        "$ErrorActionPreference = 'Stop';\
+         Add-Type -AssemblyName System.Runtime.WindowsRuntime;\
+         $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0];\
+         $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' }})[0];\
+         Function Await($WinRtTask, $ResultType) {{ $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask)); $netTask.Wait(-1) | Out-Null; $netTask.Result }};\
+         Function AwaitAction($WinRtTask) {{ $netTask = $asTaskAction.Invoke($null, @($WinRtTask)); $netTask.Wait(-1) | Out-Null }};\
+         [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null;\
+         [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null;\
+         [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime] | Out-Null;\
+         [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null;\
+         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{pdf_escaped}')) ([Windows.Storage.StorageFile]);\
+         $pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument]);\
+         $idx = [Math]::Min([uint32]{page_0}, [uint32]($pdf.PageCount - 1));\
+         $page = $pdf.GetPage($idx);\
+         $sz = $page.Size;\
+         $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions;\
+         if ($sz.Height -ge $sz.Width) {{ $opts.DestinationHeight = [uint32]{scale_to_px}; $opts.DestinationWidth = [uint32][Math]::Max(1, [Math]::Round($sz.Width * ({scale_to_px} / [double]$sz.Height))); }} else {{ $opts.DestinationWidth = [uint32]{scale_to_px}; $opts.DestinationHeight = [uint32][Math]::Max(1, [Math]::Round($sz.Height * ({scale_to_px} / [double]$sz.Width))); }};\
+         $opts.BackgroundColor = [Windows.UI.Colors]::White;\
+         $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream;\
+         AwaitAction ($page.RenderToStreamAsync($stream, $opts));\
+         $stream.Seek(0);\
+         $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream);\
+         $fs = [System.IO.File]::Create('{out_escaped}');\
+         $netStream.CopyTo($fs);\
+         $fs.Dispose(); $netStream.Dispose(); $stream.Dispose(); $page.Dispose();"
+    );
+
+    let out = Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .output()
+        .map_err(|e| format!("Failed launching PowerShell Windows.Data.Pdf: {e}"))?;
+
+    if !out.status.success() || !out_png.is_file() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = format!(
+            "Windows.Data.Pdf failed on '{}' page {}: {}",
+            pdf_path.display(),
+            page_1_based,
+            stderr.trim()
+        );
+        debug_log!("PDF_BG", "{msg}");
+        return Err(msg);
+    }
+    Ok(())
 }
 
 pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<RenderedPdfPage, String> {

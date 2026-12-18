@@ -560,70 +560,72 @@ pub fn build_pdf_index_macos_aft(
     if needed_ids.is_empty() {
         return index;
     }
-    let Ok(out) = Command::new(aft_bin).args(["ls", docs_remote_dir]).output() else {
-        return index;
-    };
-    if !out.status.success() {
-        return index;
-    }
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let root_dir = docs_remote_dir.trim_end_matches('/').to_string();
+    let mut pdf_by_parent_and_stem: HashMap<(String, String), (String, String)> = HashMap::new();
     let mut pdf_by_stem: HashMap<String, (String, String)> = HashMap::new();
-    let mut candidate_folders = Vec::new();
-    for line in stdout.lines() {
-        let entry = line.trim().trim_end_matches('/');
-        if entry.is_empty() || entry == "." || entry == ".." {
+    let mut pdoc_folders: Vec<(String, String, Vec<String>, Option<(String, String)>)> = Vec::new();
+    let mut queue: Vec<(String, String, usize)> = vec![(String::new(), root_dir, 0)];
+
+    while let Some((parent_dir, dir_path, depth)) = queue.pop() {
+        if depth > 5 {
             continue;
         }
-        if entry.to_ascii_lowercase().ends_with(".pdf") {
-            let stem = strip_kindle_doc_folder_suffix(entry).to_ascii_lowercase();
-            pdf_by_stem.insert(
-                stem,
-                (entry.to_string(), format!("{docs_remote_dir}/{entry}")),
-            );
-        } else {
-            candidate_folders.push(entry.to_string());
+        let Ok(out) = Command::new(aft_bin).args(["ls", &dir_path]).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let dir_name = dir_path.rsplit('/').next().unwrap_or("").to_string();
+        let mut found_pids = Vec::new();
+        let mut folder_pdf = None;
+
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let entry = line.trim().trim_end_matches('/');
+            if entry.is_empty() || entry == "." || entry == ".." {
+                continue;
+            }
+            let entry_path = format!("{dir_path}/{entry}");
+            if let Some(pid) = extract_pdoc_id_from_name(entry) {
+                let pid_l = pid.to_ascii_lowercase();
+                if needed_ids.contains(&pid_l) {
+                    found_pids.push(pid_l);
+                }
+            }
+            let lower = entry.to_ascii_lowercase();
+            if lower.ends_with(".pdf") {
+                let stem = strip_kindle_doc_folder_suffix(entry).to_ascii_lowercase();
+                pdf_by_parent_and_stem.insert(
+                    (dir_path.clone(), stem.clone()),
+                    (entry.to_string(), entry_path.clone()),
+                );
+                pdf_by_stem
+                    .entry(stem)
+                    .or_insert_with(|| (entry.to_string(), entry_path.clone()));
+                if folder_pdf.is_none() {
+                    folder_pdf = Some((entry.to_string(), entry_path));
+                }
+            } else if depth < 5 && (!lower.contains('.') || lower.ends_with(".sdr")) {
+                queue.push((dir_path.clone(), entry_path, depth + 1));
+            }
+        }
+        if !found_pids.is_empty() {
+            pdoc_folders.push((parent_dir, dir_name, found_pids, folder_pdf));
         }
     }
 
     let pdf_cache_dir = cache_root.join("documents");
     let _ = fs::create_dir_all(&pdf_cache_dir);
 
-    for folder in candidate_folders {
-        let folder_path = format!("{docs_remote_dir}/{folder}");
-        let Ok(sub_out) = Command::new(aft_bin).args(["ls", &folder_path]).output() else {
-            continue;
-        };
-        if !sub_out.status.success() {
-            continue;
-        }
-        let mut found_pids = Vec::new();
-        let mut folder_pdf = None;
-        for sub_line in String::from_utf8_lossy(&sub_out.stdout).lines() {
-            let sub_entry = sub_line.trim().trim_end_matches('/');
-            if sub_entry.is_empty() || sub_entry == "." || sub_entry == ".." {
-                continue;
-            }
-            if let Some(pid) = extract_pdoc_id_from_name(sub_entry) {
-                let pid_l = pid.to_ascii_lowercase();
-                if needed_ids.contains(&pid_l) {
-                    found_pids.push(pid_l);
-                }
-            }
-            if sub_entry.to_ascii_lowercase().ends_with(".pdf") && folder_pdf.is_none() {
-                folder_pdf = Some((
-                    sub_entry.to_string(),
-                    format!("{folder_path}/{sub_entry}"),
-                ));
-            }
-        }
-        if found_pids.is_empty() {
-            continue;
-        }
-        let target_pdf = folder_pdf.or_else(|| {
-            let clean_stem = strip_kindle_doc_folder_suffix(&folder).to_ascii_lowercase();
-            pdf_by_stem.get(&clean_stem).cloned()
-        });
+    for (parent_dir, folder_name, found_pids, folder_pdf) in pdoc_folders {
+        let clean_stem = strip_kindle_doc_folder_suffix(&folder_name).to_ascii_lowercase();
+        let target_pdf = folder_pdf
+            .or_else(|| {
+                pdf_by_parent_and_stem
+                    .get(&(parent_dir, clean_stem.clone()))
+                    .cloned()
+            })
+            .or_else(|| pdf_by_stem.get(&clean_stem).cloned());
         if let Some((pdf_name, remote_pdf_path)) = target_pdf {
             let local_pdf = pdf_cache_dir.join(sanitize_filename(&pdf_name));
             for pid_l in found_pids {
