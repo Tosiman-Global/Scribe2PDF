@@ -11,6 +11,7 @@ usage.json
 questions.json
 inbox/
 investigation.cany/
+reference/
 
 # OS / Editor files
 .DS_Store

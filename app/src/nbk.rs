@@ -1116,8 +1116,6 @@ fn assemble_notebook_from_fragments(
         .or_else(|| pages.iter().find_map(|p| p.template))
         .unwrap_or(PaperTemplate::RuledMedium);
 
-    let hwr_preview = extract_hwr_preview_from_fragments(&decoded_fragments, &symtab);
-
     let sibling_db_title = lookup_sibling_db_title(original_nbk, &id, detected_book_id.as_deref());
     let saved_name = lookup_saved_notebook_name(&id, detected_book_id.as_deref());
     let folder_name = id.clone();
@@ -1126,6 +1124,9 @@ fn assemble_notebook_from_fragments(
         detect_pdoc_from_paths(&folder_name, original_nbk, &source_display_path);
     if is_pdf_annotation && pdoc_id.is_none() {
         pdoc_id = detected_book_id.clone();
+    }
+    if is_pdf_annotation {
+        swap_first_and_last_annotated_page_numbers(&mut pages);
     }
 
     let final_title = saved_name
@@ -1164,7 +1165,6 @@ fn assemble_notebook_from_fragments(
         attached_pdf_path: None,
         attached_pdf_name: None,
         attached_pdf_remote_uri: None,
-        hwr_preview,
         source_display_path,
         local_nbk_path: Some(original_nbk.to_path_buf()),
         template: final_template,
@@ -1174,6 +1174,24 @@ fn assemble_notebook_from_fragments(
         file_size_bytes,
         diagnostics,
     })
+}
+
+/// In PDOC annotation notebooks, Kindle's section list keeps the start page in place while
+/// reversing the first and last pages that contain strokes. Swap their assigned PDF `page_number`s.
+pub fn swap_first_and_last_annotated_page_numbers(pages: &mut [NotebookPage]) {
+    let first_marked = pages
+        .iter()
+        .position(|p| p.strokes.iter().any(|s| !s.points.is_empty()));
+    let last_marked = pages
+        .iter()
+        .rposition(|p| p.strokes.iter().any(|s| !s.points.is_empty()));
+    if let (Some(first), Some(last)) = (first_marked, last_marked) {
+        if first < last {
+            let tmp = pages[first].page_number;
+            pages[first].page_number = pages[last].page_number;
+            pages[last].page_number = tmp;
+        }
+    }
 }
 
 /// Extracts the `{random_id}` prefix from a Kindle Scribe PDOC folder name such as
@@ -1309,103 +1327,6 @@ fn extract_book_id_from_ion(val: &IonValue, symtab: &SymbolTable) -> Option<Stri
             None
         }
         _ => None,
-    }
-}
-
-fn extract_hwr_preview_from_fragments(
-    decoded_fragments: &[DecodedFragment],
-    symtab: &SymbolTable,
-) -> Option<String> {
-    // Collect `(top_y, left_x, word)` from `$142` HWR items containing `$749` candidates
-    let mut words: Vec<(f32, f32, String)> = Vec::new();
-    for df in decoded_fragments {
-        if df.resolved_type != "storyline" && df.resolved_type != "$259" {
-            continue;
-        }
-        for v in &df.ion_values {
-            collect_hwr_words_from_ion(v, symtab, &mut words);
-        }
-        if !words.is_empty() {
-            // Only extract preview from the first page storyline that has HWR text
-            break;
-        }
-    }
-    if words.is_empty() {
-        return None;
-    }
-    words.sort_by(|a, b| {
-        let row_a = (a.0 / 280.0).round() as i32;
-        let row_b = (b.0 / 280.0).round() as i32;
-        row_a
-            .cmp(&row_b)
-            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    let mut joined = String::new();
-    for (_, _, w) in words.into_iter().take(10) {
-        let clean = w.trim();
-        if clean.is_empty() {
-            continue;
-        }
-        if !joined.is_empty() {
-            if joined.len() + 1 + clean.len() > 64 {
-                break;
-            }
-            joined.push(' ');
-        }
-        joined.push_str(clean);
-    }
-    if joined.is_empty() {
-        None
-    } else {
-        Some(joined)
-    }
-}
-
-fn collect_hwr_words_from_ion(
-    val: &IonValue,
-    symtab: &SymbolTable,
-    out: &mut Vec<(f32, f32, String)>,
-) {
-    match val.unwrap_annotated() {
-        IonValue::Struct(fields) => {
-            let mut top = 0.0f32;
-            let mut left = 0.0f32;
-            let mut candidate: Option<String> = None;
-            for (fid, fval) in fields {
-                let fname = symtab.resolve(*fid);
-                if fname == "$58" || fname == "top" {
-                    if let Some(n) = fval.as_f64() {
-                        top = n as f32;
-                    }
-                } else if fname == "$59" || fname == "left" {
-                    if let Some(n) = fval.as_f64() {
-                        left = n as f32;
-                    }
-                } else if fname == "$749" {
-                    if let IonValue::List(items) | IonValue::Sexp(items) = fval.unwrap_annotated() {
-                        if let Some(first) = items.first().and_then(|x| x.as_str(symtab)) {
-                            let trimmed = first.trim();
-                            if !trimmed.is_empty() {
-                                candidate = Some(trimmed.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(w) = candidate {
-                out.push((top, left, w));
-                return;
-            }
-            for (_, fval) in fields {
-                collect_hwr_words_from_ion(fval, symtab, out);
-            }
-        }
-        IonValue::List(items) | IonValue::Sexp(items) => {
-            for item in items {
-                collect_hwr_words_from_ion(item, symtab, out);
-            }
-        }
-        _ => {}
     }
 }
 

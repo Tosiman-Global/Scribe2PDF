@@ -179,6 +179,24 @@ pub fn prompt_open_notebooks_folder() -> Option<PathBuf> {
     None
 }
 
+pub fn prompt_open_nbk_files() -> Option<Vec<PathBuf>> {
+    let mut dialog =
+        rfd::FileDialog::new().set_title("Upload Kindle Scribe Notebook Files");
+    if let Some(dir) = default_documents_or_home_dir() {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(files) = dialog.pick_files() {
+        return Some(files);
+    }
+
+    #[cfg(target_os = "linux")]
+    if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_err() {
+        return prompt_open_nbk_file().map(|file| vec![file]);
+    }
+
+    None
+}
+
 pub fn prompt_open_nbk_file() -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new()
         .set_title("Upload Standalone Kindle Scribe Notebook (nbk)");

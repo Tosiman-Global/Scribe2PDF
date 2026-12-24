@@ -13,7 +13,8 @@ use eframe::egui::{
 
 use crate::dialogs::{
     default_documents_or_home_dir, prompt_export_folder_dialog, prompt_open_nbk_file,
-    prompt_open_notebooks_folder, prompt_save_pdf_cli_fallback, prompt_save_pdf_dialog,
+    prompt_open_nbk_files, prompt_open_notebooks_folder, prompt_save_pdf_cli_fallback,
+    prompt_save_pdf_dialog,
     sanitize_pdf_filename, with_pdf_ext,
 };
 use crate::model::{
@@ -27,7 +28,7 @@ use crate::mtp::{
 };
 use crate::nbk::{app_config_dir, read_nbk_notebook, save_notebook_name};
 use crate::pdf::{export_notebook_pages_to_pdf, PdfExportOptions};
-use crate::pdf_bg::{render_pdf_page_rgba, RenderedPdfPage};
+use crate::pdf_bg::{probe_pdf_page_count, render_pdf_page_rgba, RenderedPdfPage};
 use crate::template_render::resolve_page_template_geometry;
 
 // Google Material Icons (`MaterialIcons-Regular.ttf`) codepoints
@@ -38,7 +39,7 @@ const MI_CHECK_BOX: &str = "\u{e834}";
 const MI_CHECK_BOX_OUTLINE: &str = "\u{e835}";
 const MI_DELETE: &str = "\u{e872}";
 const MI_EDIT: &str = "\u{e3c9}";
-const MI_FILE: &str = "\u{e24d}";
+const MI_FILE_UPLOAD: &str = "\u{e2c6}";
 const MI_FILTER_LIST: &str = "\u{e152}";
 const MI_FOLDER_OPEN: &str = "\u{e2c8}";
 const MI_FORMAT_CLEAR: &str = "\u{e239}";
@@ -215,7 +216,6 @@ struct RenameModalState {
 #[derive(Debug, Clone, Copy, Default)]
 struct CardAction {
     open: bool,
-    export: bool,
     toggle_select: bool,
     rename: bool,
 }
@@ -293,6 +293,7 @@ pub struct KindleScribeApp {
     render_queue: Arc<(Mutex<LazyRenderQueueState>, Condvar)>,
     render_rx: Receiver<LazyRenderMsg>,
     pdf_bg_cache: HashMap<PdfBgKey, PdfBgSlot>,
+    pdf_page_count_cache: HashMap<PathBuf, Option<usize>>,
     pdf_bg_tx: Sender<PdfBgMsg>,
     pdf_bg_rx: Receiver<PdfBgMsg>,
 }
@@ -442,6 +443,7 @@ impl KindleScribeApp {
             render_queue,
             render_rx,
             pdf_bg_cache: HashMap::new(),
+            pdf_page_count_cache: HashMap::new(),
             pdf_bg_tx,
             pdf_bg_rx,
         };
@@ -504,6 +506,16 @@ impl KindleScribeApp {
         }
     }
 
+    fn cached_pdf_page_count(&mut self, pdf_path: &Path) -> Option<usize> {
+        if let Some(&cached) = self.pdf_page_count_cache.get(pdf_path) {
+            return cached;
+        }
+        let probed = probe_pdf_page_count(pdf_path);
+        self.pdf_page_count_cache
+            .insert(pdf_path.to_path_buf(), probed);
+        probed
+    }
+
     fn ensure_pdf_bg_texture(
         &mut self,
         ctx: &egui::Context,
@@ -511,14 +523,26 @@ impl KindleScribeApp {
         page_1_based: usize,
         scale_to_px: u32,
     ) -> (Option<egui::TextureId>, bool) {
+        let (tex, _, loading) =
+            self.ensure_pdf_bg_texture_with_size(ctx, pdf_path, page_1_based, scale_to_px);
+        (tex, loading)
+    }
+
+    fn ensure_pdf_bg_texture_with_size(
+        &mut self,
+        ctx: &egui::Context,
+        pdf_path: &Path,
+        page_1_based: usize,
+        scale_to_px: u32,
+    ) -> (Option<egui::TextureId>, Option<[usize; 2]>, bool) {
         let key = (pdf_path.to_path_buf(), page_1_based.max(1), scale_to_px);
         match self.pdf_bg_cache.get(&key) {
-            Some(PdfBgSlot::Ready(tex)) => (Some(tex.id()), false),
+            Some(PdfBgSlot::Ready(tex)) => (Some(tex.id()), Some(tex.size()), false),
             Some(PdfBgSlot::Loading) => {
                 ctx.request_repaint();
-                (None, true)
+                (None, None, true)
             }
-            Some(PdfBgSlot::Failed) => (None, false),
+            Some(PdfBgSlot::Failed) => (None, None, false),
             None => {
                 self.pdf_bg_cache.insert(key.clone(), PdfBgSlot::Loading);
                 let tx = self.pdf_bg_tx.clone();
@@ -528,7 +552,7 @@ impl KindleScribeApp {
                     let _ = tx.send((req_key, res));
                 });
                 ctx.request_repaint();
-                (None, true)
+                (None, None, true)
             }
         }
     }
@@ -536,7 +560,7 @@ impl KindleScribeApp {
     fn reset_selected_export_pages(&mut self, notebook_idx: usize) {
         self.selected_export_pages.clear();
         if let Some(doc) = self.notebooks.get(notebook_idx) {
-            for i in 0..doc.pages.len() {
+            for i in notebook_display_page_indices(doc) {
                 self.selected_export_pages.insert(i);
             }
         }
@@ -626,6 +650,7 @@ impl KindleScribeApp {
         self.ready_thumbnails.clear();
         self.rendered_indices.clear();
         self.pdf_bg_cache.clear();
+        self.pdf_page_count_cache.clear();
         self.pdf_index = None;
         self.pdf_index_built = false;
         self.pdf_index_building = false;
@@ -885,8 +910,8 @@ impl KindleScribeApp {
     }
 
     fn trigger_upload_standalone_nbk(&mut self) {
-        if let Some(file) = prompt_open_nbk_file() {
-            self.open_standalone_nbk_path(file);
+        if let Some(files) = prompt_open_nbk_files() {
+            self.open_standalone_nbk_paths(files);
             return;
         }
 
@@ -902,35 +927,83 @@ impl KindleScribeApp {
     }
 
     fn open_standalone_nbk_path(&mut self, file: PathBuf) {
-        let display = file.display().to_string();
-        match read_nbk_notebook(&file, Some(display.clone())) {
-            Ok(doc) => {
-                self.source_uri_input = display.clone();
-                if let Some(existing_idx) = self
-                    .notebooks
-                    .iter()
-                    .position(|n| n.source_display_path == doc.source_display_path)
-                {
+        self.open_standalone_nbk_paths(vec![file]);
+    }
+
+    fn open_standalone_nbk_paths(&mut self, files: Vec<PathBuf>) {
+        let mut imported = 0usize;
+        let mut failed = Vec::new();
+        let mut seen_paths = HashSet::new();
+        let mut last_display = None;
+
+        for file in files {
+            let identity_path = standalone_source_identity(&file);
+            if !seen_paths.insert(identity_path.clone()) {
+                continue;
+            }
+            if !file.is_file() {
+                failed.push(format!("{} (not a file)", file.display()));
+                continue;
+            }
+
+            // Use the canonical full path as the source identity. Different folders may each
+            // contain a file named `nbk`, and each must remain a separate notebook.
+            let display = identity_path.display().to_string();
+            match read_nbk_notebook(&identity_path, Some(display.clone())) {
+                Ok(doc) => {
                     self.ready_thumbnails.insert(doc.id.clone());
-                    self.rendered_indices.insert(existing_idx);
-                    self.unloaded_stubs.remove(&existing_idx);
-                    self.notebooks[existing_idx] = doc;
-                    self.selected_notebook = existing_idx;
-                } else {
-                    self.ready_thumbnails.insert(doc.id.clone());
-                    let new_idx = self.notebooks.len();
-                    self.rendered_indices.insert(new_idx);
-                    self.notebooks.push(doc);
-                    self.selected_notebook = new_idx;
+                    if let Some(existing_idx) = self
+                        .notebooks
+                        .iter()
+                        .position(|n| n.source_display_path == doc.source_display_path)
+                    {
+                        self.rendered_indices.insert(existing_idx);
+                        self.unloaded_stubs.remove(&existing_idx);
+                        self.notebooks[existing_idx] = doc;
+                        self.selected_notebook = existing_idx;
+                    } else {
+                        let new_idx = self.notebooks.len();
+                        self.rendered_indices.insert(new_idx);
+                        self.notebooks.push(doc);
+                        self.selected_notebook = new_idx;
+                    }
+                    imported += 1;
+                    last_display = Some(display);
                 }
-                self.selected_page = 0;
-                self.reset_selected_export_pages(self.selected_notebook);
-                self.status_banner = format!("Loaded standalone notebook from {display}");
-                self.export_toast = None;
+                Err(err) => failed.push(format!("{}: {err}", file.display())),
             }
-            Err(err) => {
-                self.export_toast = Some((format!("Could not read .nbk file: {err}"), false));
-            }
+        }
+
+        if imported > 0 {
+            self.source_uri_input = last_display.clone().unwrap_or_default();
+            self.selected_page = 0;
+            self.reset_selected_export_pages(self.selected_notebook);
+            self.status_banner = if imported == 1 {
+                format!(
+                    "Loaded standalone notebook from {}",
+                    last_display.as_deref().unwrap_or_default()
+                )
+            } else {
+                format!("Loaded {imported} standalone notebook(s)")
+            };
+        }
+
+        if failed.is_empty() {
+            self.export_toast = if imported > 1 {
+                Some((format!("Loaded {imported} standalone notebook(s)."), true))
+            } else {
+                None
+            };
+        } else {
+            let detail = failed.first().cloned().unwrap_or_default();
+            self.export_toast = Some((
+                format!(
+                    "Loaded {imported} notebook(s); {} file(s) could not be opened. {}",
+                    failed.len(),
+                    detail
+                ),
+                imported > 0,
+            ));
         }
     }
 
@@ -1081,6 +1154,18 @@ impl KindleScribeApp {
 
 impl eframe::App for KindleScribeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dropped_files = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect::<Vec<_>>()
+        });
+        if !dropped_files.is_empty() {
+            self.open_standalone_nbk_paths(dropped_files);
+        }
+
         let mut decoded_any_pdf_bg = false;
         while let Ok((key, res)) = self.pdf_bg_rx.try_recv() {
             match res {
@@ -1265,10 +1350,41 @@ impl eframe::App for KindleScribeApp {
         self.render_open_file_modal(ctx);
         self.render_rename_modal(ctx);
         self.render_settings_modal(ctx);
+        self.render_drop_overlay(ctx);
     }
 }
 
 impl KindleScribeApp {
+    fn render_drop_overlay(&self, ctx: &egui::Context) {
+        let has_hovered_files = ctx.input(|input| !input.raw.hovered_files.is_empty());
+        if !has_hovered_files {
+            return;
+        }
+
+        egui::Area::new(egui::Id::new("nbk_drop_overlay"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(255, 254, 251, 245))
+                    .stroke(UiStroke::new(2.0_f32, Color32::from_rgb(26, 102, 76)))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(egui::Margin::symmetric(36.0, 28.0))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(format!("{MI_FILE_UPLOAD} Drop notebook files here"))
+                                    .size(20.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(26, 102, 76)),
+                            );
+                            ui.add_space(4.0);
+                            ui.label("Drop multiple files at once; notebook files are often named nbk.");
+                        });
+                    });
+            });
+    }
+
     fn render_top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_header_panel")
             .frame(
@@ -1411,12 +1527,12 @@ impl KindleScribeApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(format!("{MI_FILE} Upload standalone nbk file…"))
+                                RichText::new(format!("{MI_FILE_UPLOAD} Upload notebook files…"))
                                     .size(13.0),
                             )
                             .min_size(Vec2::new(182.0, 28.0)),
                         )
-                        .on_hover_text("Open an individual Kindle Scribe 'nbk' or '.nbk' file")
+                        .on_hover_text("Open one or more Kindle Scribe notebook files (often named 'nbk')")
                         .clicked()
                     {
                         self.trigger_upload_standalone_nbk();
@@ -1494,7 +1610,7 @@ impl KindleScribeApp {
     }
 
     /// Default Screen: Lists all notebooks discovered on the Kindle Scribe (with live page & template previews),
-    /// or displays "Scribe is not connected" with an "Upload standalone nbk file" button.
+    /// or displays "Scribe is not connected" with a notebook upload button.
     fn render_gallery_greeting(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(
@@ -1515,29 +1631,33 @@ impl KindleScribeApp {
                                 ui.set_max_width(480.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
+                                        RichText::new(MI_FILE_UPLOAD)
+                                            .font(FontId::proportional(58.0))
+                                            .color(Color32::from_rgb(132, 136, 142)),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
                                         RichText::new("Scribe is not connected")
                                             .font(FontId::proportional(24.0))
                                             .strong()
                                             .color(Color32::from_rgb(28, 30, 33)),
                                     );
-                                    ui.add_space(10.0);
+                                    ui.add_space(8.0);
                                     ui.label(
                                         RichText::new(
-                                            "Connect and unlock your Kindle Scribe over USB MTP (expected path: .notebooks/<folder>/nbk), or open a standalone notebook file from your computer.",
+                                            "If the files are not displayed, make sure your Kindle is unlocked and displays sharing files.\nTry a different USB cable and/or port on your device",
                                         )
-                                        .size(13.5)
+                                        .size(12.8)
                                         .color(Color32::from_rgb(94, 97, 104)),
                                     );
-                                    ui.add_space(22.0);
+                                    ui.add_space(18.0);
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(format!(
-                                                    "{MI_FILE} Upload standalone nbk file"
-                                                ))
-                                                .size(14.5)
-                                                .strong()
-                                                .color(Color32::WHITE),
+                                                RichText::new("Upload notebook files")
+                                                    .size(14.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
                                             )
                                             .fill(Color32::from_rgb(26, 102, 76))
                                             .min_size(Vec2::new(245.0, 38.0)),
@@ -1547,41 +1667,47 @@ impl KindleScribeApp {
                                         self.trigger_upload_standalone_nbk();
                                     }
                                     ui.add_space(12.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(format!(
-                                                        "{MI_REFRESH} Retry Kindle MTP Scan"
-                                                    ))
-                                                    .size(12.8),
+                                    let controls_width = ui.available_width();
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(controls_width, 30.0),
+                                        egui::Layout::left_to_right(egui::Align::Center)
+                                            .with_main_align(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(format!(
+                                                            "{MI_REFRESH} Retry Kindle MTP Scan"
+                                                        ))
+                                                        .size(12.8),
+                                                    )
+                                                    .min_size(Vec2::new(178.0, 30.0)),
                                                 )
-                                                .min_size(Vec2::new(178.0, 30.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            let uri = self.source_uri_input.clone();
-                                            self.scan_source(&uri);
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(format!(
-                                                        "{MI_FOLDER_OPEN} Browse Mounted Folder…"
-                                                    ))
-                                                    .size(12.8),
-                                                )
-                                                .min_size(Vec2::new(188.0, 30.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            if let Some(folder) = prompt_open_notebooks_folder() {
-                                                let s = folder.display().to_string();
-                                                self.source_uri_input = s.clone();
-                                                self.scan_source(&s);
+                                                .clicked()
+                                            {
+                                                let uri = self.source_uri_input.clone();
+                                                self.scan_source(&uri);
                                             }
-                                        }
-                                    });
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(format!(
+                                                            "{MI_FOLDER_OPEN} Browse Mounted Folder…"
+                                                        ))
+                                                        .size(12.8),
+                                                    )
+                                                    .min_size(Vec2::new(188.0, 30.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some(folder) = prompt_open_notebooks_folder() {
+                                                    let s = folder.display().to_string();
+                                                    self.source_uri_input = s.clone();
+                                                    self.scan_source(&s);
+                                                }
+                                            }
+                                        },
+                                    );
                                 });
                             });
                     });
@@ -1636,20 +1762,6 @@ impl KindleScribeApp {
                             } else {
                                 MI_ARROW_UPWARD
                             };
-                            let dir_btn = ui
-                                .add(
-                                    egui::Button::new(RichText::new(dir_arrow).size(13.5).strong())
-                                        .min_size(Vec2::new(30.0, 34.0)),
-                                )
-                                .on_hover_text(if self.sort_descending {
-                                    "Sorted descending (newest / highest first). Click to reverse."
-                                } else {
-                                    "Sorted ascending (oldest / lowest first). Click to reverse."
-                                });
-                            if dir_btn.clicked() {
-                                self.sort_descending = !self.sort_descending;
-                            }
-
                             let filter_btn_label =
                                 format!("{MI_FILTER_LIST} Filter: {} {dir_arrow}", self.sort_by.label());
                             ui.menu_button(
@@ -1674,14 +1786,45 @@ impl KindleScribeApp {
                                             )
                                             .clicked()
                                         {
-                                            if self.sort_by == mode {
-                                                self.sort_descending = !self.sort_descending;
-                                            } else {
+                                            if self.sort_by != mode {
                                                 self.sort_by = mode;
                                                 self.sort_descending = true;
                                             }
                                             ui.close_menu();
                                         }
+                                    }
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Sort Order")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(100, 104, 112)),
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            self.sort_descending,
+                                            RichText::new(format!(
+                                                "{MI_ARROW_DOWNWARD} Descending (newest / highest first)"
+                                            ))
+                                            .size(13.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.sort_descending = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            !self.sort_descending,
+                                            RichText::new(format!(
+                                                "{MI_ARROW_UPWARD} Ascending (oldest / lowest first)"
+                                            ))
+                                            .size(13.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.sort_descending = false;
+                                        ui.close_menu();
                                     }
                                     ui.separator();
                                     ui.checkbox(
@@ -1777,11 +1920,6 @@ impl KindleScribeApp {
                                 .book_id
                                 .as_deref()
                                 .map(|b| b.to_ascii_lowercase().contains(&query))
-                                .unwrap_or(false)
-                            || nb
-                                .hwr_preview
-                                .as_deref()
-                                .map(|h| h.to_ascii_lowercase().contains(&query))
                                 .unwrap_or(false)
                             || nb.template.label().to_ascii_lowercase().contains(&query);
                         let matches_strokes = !self.only_with_strokes || nb.total_strokes() > 0;
@@ -2073,14 +2211,13 @@ impl KindleScribeApp {
                 }
 
                 let mut action_inspect: Option<usize> = None;
-                let mut action_export: Option<usize> = None;
                 let mut action_rename: Option<usize> = None;
                 let mut action_toggle_select: Vec<usize> = Vec::new();
                 let mut visible_unloaded: Vec<(usize, DiscoveredStub)> = Vec::new();
 
                 let avail_w = ui.available_width().max(260.0);
                 let card_w = 246.0f32;
-                let card_h = 446.0f32;
+                let card_h = 400.0f32;
                 let card_gap = 20.0f32;
                 let cols = ((avail_w + card_gap) / (card_w + card_gap))
                     .floor()
@@ -2111,10 +2248,10 @@ impl KindleScribeApp {
                                         let nb = &self.notebooks[nb_idx];
                                         if nb.is_pdf_annotation {
                                             nb.attached_pdf_path.clone().map(|p| {
-                                                let pg_num = nb
-                                                    .pages
+                                                let pg_num = notebook_display_page_indices(nb)
                                                     .first()
-                                                    .map(|pg| pg.page_number.max(1))
+                                                    .and_then(|&page_idx| nb.pages.get(page_idx))
+                                                    .map(|page| page.page_number.max(1))
                                                     .unwrap_or(1);
                                                 (p, pg_num)
                                             })
@@ -2159,9 +2296,6 @@ impl KindleScribeApp {
                                         action_rename = Some(nb_idx);
                                     } else if act.open {
                                         action_inspect = Some(nb_idx);
-                                    }
-                                    if act.export {
-                                        action_export = Some(nb_idx);
                                     }
                                 }
                             });
@@ -2219,15 +2353,22 @@ impl KindleScribeApp {
                     self.selected_page = 0;
                     self.view_mode = ViewMode::PageInspector;
                 }
-                if let Some(idx) = action_export {
-                    self.selected_notebook = idx;
-                    self.trigger_export_dialog(idx);
-                }
             });
     }
 
     /// Detailed Multi-Page Preview & PDF Export Inspector.
     fn render_page_inspector(&mut self, ctx: &egui::Context) {
+        let visible_page_indices = self
+            .notebooks
+            .get(self.selected_notebook)
+            .map(notebook_display_page_indices)
+            .unwrap_or_default();
+        if !visible_page_indices.contains(&self.selected_page) {
+            if let Some(&first_page) = visible_page_indices.first() {
+                self.selected_page = first_page;
+            }
+        }
+
         // Left sidebar: miniature template strip of all discovered notebooks
         egui::SidePanel::left("inspector_notebook_rail")
             .resizable(true)
@@ -2326,7 +2467,10 @@ impl KindleScribeApp {
                                     let is_ready = self.rendered_indices.contains(&idx)
                                         && !self.unloaded_stubs.contains_key(&idx);
                                     if is_ready {
-                                        if let Some(first_page) = nb.pages.first() {
+                                        if let Some(first_page) = notebook_display_page_indices(nb)
+                                            .first()
+                                            .and_then(|&page_idx| nb.pages.get(page_idx))
+                                        {
                                             paint_notebook_sheet(
                                                 ui.painter(),
                                                 draw_rect,
@@ -2439,9 +2583,14 @@ impl KindleScribeApp {
                 let doc_pdoc_id = self.notebooks[nb_idx].pdoc_id.clone();
                 let doc_attached_pdf_path = self.notebooks[nb_idx].attached_pdf_path.clone();
                 let doc_attached_pdf_name = self.notebooks[nb_idx].attached_pdf_name.clone();
-                let doc_hwr = self.notebooks[nb_idx].hwr_preview.clone();
                 let doc_tpl = self.notebooks[nb_idx].template;
                 let page_count = self.notebooks[nb_idx].pages.len();
+                let visible_page_count = visible_page_indices.len();
+                let displayed_page_count = if doc_is_pdf_annot {
+                    visible_page_count
+                } else {
+                    page_count
+                };
                 let stroke_count = self.notebooks[nb_idx].total_strokes();
                 let source_path = self.notebooks[nb_idx].source_display_path.clone();
                 let modified_label = self.notebooks[nb_idx].modified_label.clone();
@@ -2479,7 +2628,7 @@ impl KindleScribeApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "{page_count} page(s) • {stroke_count} strokes • {modified_label}"
+                            "{displayed_page_count} page(s) • {stroke_count} strokes • {modified_label}"
                         ))
                         .size(12.2)
                         .color(Color32::from_rgb(95, 99, 106)),
@@ -2497,18 +2646,6 @@ impl KindleScribeApp {
                         }
                     });
                 });
-                if let Some(ref hwr) = doc_hwr {
-                    ui.add_space(3.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("Recognized notes: \"{hwr}\""))
-                                .size(11.6)
-                                .italics()
-                                .color(Color32::from_rgb(76, 94, 84)),
-                        )
-                        .wrap(),
-                    );
-                }
                 if let Some(ref bid) = doc_book_id {
                     ui.label(
                         RichText::new(format!("Book ID: {bid}"))
@@ -2614,14 +2751,19 @@ impl KindleScribeApp {
                 ui.add_space(10.0);
 
                 // Export Selected Pages controls
-                let sel_page_count = self.selected_export_pages.len();
-                let all_pages_selected = sel_page_count == page_count;
+                let sel_page_count = visible_page_indices
+                    .iter()
+                    .filter(|idx| self.selected_export_pages.contains(idx))
+                    .count();
+                let all_pages_selected = sel_page_count == displayed_page_count;
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Pages to export ({sel_page_count}/{page_count})"))
-                            .size(12.5)
-                            .strong()
-                            .color(Color32::from_rgb(48, 52, 58)),
+                        RichText::new(format!(
+                            "Pages to export ({sel_page_count}/{displayed_page_count})"
+                        ))
+                        .size(12.5)
+                        .strong()
+                        .color(Color32::from_rgb(48, 52, 58)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("None").clicked() {
@@ -2634,7 +2776,8 @@ impl KindleScribeApp {
                             }
                         }
                         if ui.small_button("All").clicked() {
-                            for i in 0..page_count {
+                            self.selected_export_pages.clear();
+                            for &i in &visible_page_indices {
                                 self.selected_export_pages.insert(i);
                             }
                         }
@@ -2647,7 +2790,9 @@ impl KindleScribeApp {
                 let export_cta_label = if all_pages_selected {
                     format!("{MI_PDF} Export All Pages as PDF…")
                 } else {
-                    format!("{MI_PDF} Export Selected ({sel_page_count}/{page_count}) as PDF…")
+                    format!(
+                        "{MI_PDF} Export Selected ({sel_page_count}/{displayed_page_count}) as PDF…"
+                    )
                 };
                 let chosen_pages_vec: Option<Vec<usize>> = if all_pages_selected {
                     None
@@ -2691,24 +2836,41 @@ impl KindleScribeApp {
                 ui.add_space(8.0);
 
                 // Page thumbnails for quick multi-page jumping & page export selection
+                let page_strip_title = if doc_is_pdf_annot {
+                    "Annotated PDF pages (check to include in PDF)"
+                } else {
+                    "Pages in Notebook (check to include in PDF)"
+                };
                 ui.label(
-                    RichText::new("Pages in Notebook (check to include in PDF)")
+                    RichText::new(page_strip_title)
                         .size(12.5)
                         .strong()
                         .color(Color32::from_rgb(55, 58, 64)),
                 );
                 ui.add_space(6.0);
 
-                let pages_snapshot = self.notebooks[nb_idx].pages.clone();
+                let pages_snapshot: Vec<(usize, usize, NotebookPage)> = visible_page_indices
+                    .iter()
+                    .filter_map(|&page_idx| {
+                        self.notebooks[nb_idx]
+                            .pages
+                            .get(page_idx)
+                            .cloned()
+                            .map(|page| {
+                                let pdf_page_number = page.page_number.max(1);
+                                (page_idx, pdf_page_number, page)
+                            })
+                    })
+                    .collect();
                 let strip_pdf_bgs: Vec<(Option<egui::TextureId>, bool)> = pages_snapshot
                     .iter()
-                    .map(|pg| {
+                    .map(|(_, pdf_page_number, _)| {
                         if doc_is_pdf_annot {
                             if let Some(ref pdf_path) = doc_attached_pdf_path {
                                 return self.ensure_pdf_bg_texture(
                                     ctx,
                                     pdf_path,
-                                    pg.page_number.max(1),
+                                    *pdf_page_number,
                                     260,
                                 );
                             }
@@ -2725,10 +2887,12 @@ impl KindleScribeApp {
                     .id_salt("page_strip")
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            for (p_idx, pg) in pages_snapshot.iter().enumerate() {
-                                let is_cur = p_idx == self.selected_page;
-                                let mut is_checked = self.selected_export_pages.contains(&p_idx);
-                                let (pg_bg_tex, pg_bg_loading) = strip_pdf_bgs[p_idx];
+                            for (display_idx, (p_idx, pdf_page_number, pg)) in
+                                pages_snapshot.iter().enumerate()
+                            {
+                                let is_cur = *p_idx == self.selected_page;
+                                let mut is_checked = self.selected_export_pages.contains(p_idx);
+                                let (pg_bg_tex, pg_bg_loading) = strip_pdf_bgs[display_idx];
                                 ui.vertical(|ui| {
                                     let (r, resp) = ui.allocate_exact_size(
                                         Vec2::new(62.0, 82.0),
@@ -2739,7 +2903,7 @@ impl KindleScribeApp {
                                         draw_loading_reading_line_animation(
                                             ui.painter(),
                                             r,
-                                            time + (p_idx as f64) * 0.25,
+                                            time + (display_idx as f64) * 0.25,
                                         );
                                         ui.ctx().request_repaint();
                                     } else {
@@ -2763,16 +2927,21 @@ impl KindleScribeApp {
                                         );
                                     }
                                     if resp.clicked() {
-                                        self.selected_page = p_idx;
+                                        self.selected_page = *p_idx;
                                     }
+                                    let page_label = if doc_is_pdf_annot {
+                                        *pdf_page_number
+                                    } else {
+                                        *p_idx + 1
+                                    };
                                     if ui
-                                        .checkbox(&mut is_checked, format!("Pg {}", p_idx + 1))
+                                        .checkbox(&mut is_checked, format!("Pg {page_label}"))
                                         .changed()
                                     {
                                         if is_checked {
-                                            self.selected_export_pages.insert(p_idx);
+                                            self.selected_export_pages.insert(*p_idx);
                                         } else {
-                                            self.selected_export_pages.remove(&p_idx);
+                                            self.selected_export_pages.remove(p_idx);
                                         }
                                     }
                                 });
@@ -2823,26 +2992,52 @@ impl KindleScribeApp {
                     .inner_margin(egui::Margin::symmetric(18.0, 12.0)),
             )
             .show(ctx, |ui| {
-                let Some(doc) = self.notebooks.get(self.selected_notebook) else {
+                let Some(page) = self
+                    .notebooks
+                    .get(self.selected_notebook)
+                    .and_then(|doc| doc.pages.get(self.selected_page))
+                    .cloned()
+                else {
                     return;
                 };
-                if self.selected_page >= doc.pages.len() {
-                    self.selected_page = 0;
+                let (doc_tpl, doc_is_pdf_annot, doc_attached_pdf_path) = {
+                    let doc = &self.notebooks[self.selected_notebook];
+                    (
+                        doc.template,
+                        doc.is_pdf_annotation,
+                        doc.attached_pdf_path.clone(),
+                    )
+                };
+                let total_pdf_pages = if doc_is_pdf_annot {
+                    doc_attached_pdf_path
+                        .as_deref()
+                        .and_then(|p| self.cached_pdf_page_count(p))
+                } else {
+                    None
+                };
+                let page_count = visible_page_indices.len();
+                if page_count == 0 {
+                    return;
                 }
-                let page_count = doc.pages.len();
+                let current_display_index = visible_page_indices
+                    .iter()
+                    .position(|&page_idx| page_idx == self.selected_page)
+                    .unwrap_or(0);
 
-                // Toolbar above page preview: Pagination + Zoom controls
+                let mut updated_pdf_page: Option<usize> = None;
+
+                // Toolbar above page preview: Pagination + PDF Page Target + Zoom controls
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(self.selected_page > 0, egui::Button::new("◀ Prev Page"))
+                        .add_enabled(current_display_index > 0, egui::Button::new("◀ Prev Page"))
                         .clicked()
                     {
-                        self.selected_page = self.selected_page.saturating_sub(1);
+                        self.selected_page = visible_page_indices[current_display_index - 1];
                     }
                     ui.label(
                         RichText::new(format!(
                             "Page {} of {}",
-                            self.selected_page + 1,
+                            current_display_index + 1,
                             page_count
                         ))
                         .size(13.5)
@@ -2850,12 +3045,50 @@ impl KindleScribeApp {
                     );
                     if ui
                         .add_enabled(
-                            self.selected_page + 1 < page_count,
+                            current_display_index + 1 < page_count,
                             egui::Button::new("Next Page ▶"),
                         )
                         .clicked()
                     {
-                        self.selected_page += 1;
+                        self.selected_page = visible_page_indices[current_display_index + 1];
+                    }
+
+                    if doc_is_pdf_annot {
+                        ui.separator();
+                        let mut target_pdf_page = page.page_number.max(1);
+                        let max_pdf_page = total_pdf_pages.unwrap_or(9999).max(1);
+                        ui.label(RichText::new("PDF Page:").size(13.0).strong());
+                        if ui
+                            .add_enabled(target_pdf_page > 1, egui::Button::new("◀"))
+                            .on_hover_text("Move this annotation layer to the previous PDF page")
+                            .clicked()
+                        {
+                            updated_pdf_page = Some(target_pdf_page - 1);
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut target_pdf_page)
+                                    .range(1..=max_pdf_page)
+                                    .speed(0.2),
+                            )
+                            .on_hover_text("Assign which PDF page receives these annotations")
+                            .changed()
+                        {
+                            updated_pdf_page = Some(target_pdf_page.clamp(1, max_pdf_page));
+                        }
+                        if let Some(total) = total_pdf_pages {
+                            ui.label(RichText::new(format!("of {total}")).size(12.5));
+                        }
+                        if ui
+                            .add_enabled(
+                                total_pdf_pages.map_or(true, |total| target_pdf_page < total),
+                                egui::Button::new("▶"),
+                            )
+                            .on_hover_text("Move this annotation layer to the next PDF page")
+                            .clicked()
+                        {
+                            updated_pdf_page = Some((target_pdf_page + 1).min(max_pdf_page));
+                        }
                     }
 
                     ui.separator();
@@ -2872,31 +3105,52 @@ impl KindleScribeApp {
                     }
                 });
 
+                if let Some(new_pdf_page) = updated_pdf_page {
+                    if let Some(nb_doc) = self.notebooks.get_mut(self.selected_notebook) {
+                        if let Some(nb_page) = nb_doc.pages.get_mut(self.selected_page) {
+                            nb_page.page_number = new_pdf_page.max(1);
+                        }
+                    }
+                }
+
                 ui.add_space(8.0);
 
-                let page = doc.pages[self.selected_page].clone();
-                let doc_tpl = doc.template;
-                let doc_is_pdf_annot = doc.is_pdf_annotation;
-                let doc_attached_pdf_path = doc.attached_pdf_path.clone();
+                let Some(page) = self
+                    .notebooks
+                    .get(self.selected_notebook)
+                    .and_then(|doc| doc.pages.get(self.selected_page))
+                    .cloned()
+                else {
+                    return;
+                };
                 let tpl_override = self.template_override;
                 let show_tpl = self.include_template_in_pdf;
                 let tpl_opacity = if show_tpl { self.template_opacity } else { 0.0 };
 
-                let (central_pdf_tex, central_pdf_loading) = if doc_is_pdf_annot {
+                let (central_pdf_tex, central_pdf_size, central_pdf_loading) = if doc_is_pdf_annot
+                {
                     if let Some(ref pdf_path) = doc_attached_pdf_path {
-                        self.ensure_pdf_bg_texture(ctx, pdf_path, page.page_number.max(1), 1200)
+                        self.ensure_pdf_bg_texture_with_size(
+                            ctx,
+                            pdf_path,
+                            page.page_number.max(1),
+                            1200,
+                        )
                     } else {
-                        (None, false)
+                        (None, None, false)
                     }
                 } else {
-                    (None, false)
+                    (None, None, false)
                 };
 
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let avail = ui.available_size();
-                        let aspect = (page.width / page.height).clamp(0.5, 1.5);
+                        let aspect = match central_pdf_size {
+                            Some([w, h]) if w > 0 && h > 0 => (w as f32 / h as f32).clamp(0.4, 2.0),
+                            _ => (page.width / page.height).clamp(0.5, 1.5),
+                        };
                         let base_h = (avail.y - 24.0).max(420.0);
                         let target_h = base_h * self.zoom;
                         let target_w = target_h * aspect;
@@ -3284,16 +3538,6 @@ impl KindleScribeApp {
                         .color(Color32::from_rgb(100, 104, 112)),
                     );
                 }
-                if let Some(ref hwr) = doc.hwr_preview {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!("First-page HWR preview: \"{hwr}\""))
-                            .size(11.5)
-                            .italics()
-                            .color(Color32::from_rgb(76, 94, 84)),
-                    );
-                }
-
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -4011,7 +4255,12 @@ fn draw_notebook_greeting_card(
                 let preview_h = preview_w * 1.32;
                 let (sheet_rect, sheet_resp) =
                     ui.allocate_exact_size(Vec2::new(preview_w, preview_h), Sense::click());
-                let thumb_hovered = sheet_resp.hovered();
+                let pointer_over_sheet = ui
+                    .ctx()
+                    .input(|input| input.pointer.hover_pos())
+                    .map(|pos| sheet_rect.contains(pos))
+                    .unwrap_or(false);
+                let thumb_hovered = sheet_resp.hovered() || pointer_over_sheet;
                 let hover_t = ui.ctx().animate_bool(sheet_resp.id, thumb_hovered);
                 let _ = sheet_resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
 
@@ -4109,6 +4358,47 @@ fn draw_notebook_greeting_card(
                         "Select notebook for bulk export/delete (or Ctrl+Click)"
                     });
 
+                let rename_rect = Rect::from_min_size(
+                    Pos2::new(visual_rect.max.x - 35.0, visual_rect.min.y + 7.0),
+                    Vec2::new(28.0, 28.0),
+                );
+                let rename_resp = ui
+                    .interact(
+                        rename_rect,
+                        ui.make_persistent_id((
+                            "nb_rename",
+                            nb.id.as_str(),
+                            nb.source_display_path.as_str(),
+                        )),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Rename notebook");
+                if rename_resp.clicked() {
+                    act.rename = true;
+                }
+                if thumb_hovered {
+                    let rename_fill = if rename_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 250)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 224)
+                    };
+                    ui.painter()
+                        .rect_filled(rename_rect, Rounding::same(6.0), rename_fill);
+                    ui.painter().rect_stroke(
+                        rename_rect,
+                        Rounding::same(6.0),
+                        UiStroke::new(1.0_f32, Color32::from_rgb(180, 184, 188)),
+                    );
+                    ui.painter().text(
+                        rename_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        MI_EDIT,
+                        FontId::proportional(14.0),
+                        Color32::from_rgb(72, 76, 82),
+                    );
+                }
+
                 let check_bg = if is_multi_selected {
                     Color32::from_rgb(26, 102, 76)
                 } else if check_resp.hovered() {
@@ -4136,45 +4426,50 @@ fn draw_notebook_greeting_card(
                     ui.painter().line_segment([p2, p3], tick_stroke);
                 }
 
-                // Template / PDF Annotation pill overlay in top-right of miniature
-                // (Shown once note rendering is complete so template doesn't appear prematurely)
-                let (pill_text, pill_bg) = if !thumbnail_ready {
+                // Source color matches the connection badge: Kindle notebooks are green,
+                // while notebooks opened from local files are blue.
+                let (source_badge_bg, source_badge_fg) = if notebook_is_from_kindle_source(nb) {
+                    (Color32::from_rgb(216, 243, 226), Color32::from_rgb(21, 94, 52))
+                } else {
+                    (Color32::from_rgb(222, 235, 250), Color32::from_rgb(28, 72, 130))
+                };
+                let (pill_text, pill_bg, pill_fg) = if !thumbnail_ready {
                     (
                         if nb.is_pdf_annotation {
                             "PDF Note"
                         } else {
                             "Loading…"
                         },
-                        Color32::from_rgba_unmultiplied(110, 114, 120, 200),
+                        Color32::from_rgb(110, 114, 120),
+                        Color32::WHITE,
                     )
-                } else if nb.is_pdf_annotation {
-                    if nb.attached_pdf_path.is_some() {
-                        ("PDF Overlay", Color32::from_rgba_unmultiplied(22, 82, 130, 220))
-                    } else {
-                        ("PDF Notes", Color32::from_rgba_unmultiplied(145, 92, 18, 220))
-                    }
                 } else {
-                    (
-                        template_override.unwrap_or(nb.template).label(),
-                        Color32::from_rgba_unmultiplied(36, 40, 44, 205),
-                    )
+                    let pill_text = if nb.is_pdf_annotation {
+                        if nb.attached_pdf_path.is_some() {
+                            "PDF Overlay"
+                        } else {
+                            "PDF Notes"
+                        }
+                    } else {
+                        template_override.unwrap_or(nb.template).label()
+                    };
+                    (pill_text, source_badge_bg, source_badge_fg)
                 };
-                let pill_rect = Rect::from_min_size(
-                    Pos2::new(visual_rect.max.x - 98.0, visual_rect.min.y + 7.0),
-                    Vec2::new(91.0, 20.0),
-                );
-                ui.painter().rect_filled(
-                    pill_rect,
-                    Rounding::same(10.0),
-                    pill_bg,
-                );
-                ui.painter().text(
-                    pill_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    pill_text,
-                    FontId::proportional(10.5),
-                    Color32::WHITE,
-                );
+                if !thumb_hovered {
+                    let pill_rect = Rect::from_min_size(
+                        Pos2::new(visual_rect.max.x - 98.0, visual_rect.min.y + 7.0),
+                        Vec2::new(91.0, 20.0),
+                    );
+                    ui.painter()
+                        .rect_filled(pill_rect, Rounding::same(10.0), pill_bg);
+                    ui.painter().text(
+                        pill_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        pill_text,
+                        FontId::proportional(10.5),
+                        pill_fg,
+                    );
+                }
 
                 // Hover CTA badge at the bottom of the thumbnail
                 if hover_t > 0.12 && !check_resp.hovered() {
@@ -4209,7 +4504,7 @@ fn draw_notebook_greeting_card(
                     .unwrap_or(false);
                 if check_resp.clicked() || (sheet_resp.clicked() && pointer_in_check) {
                     act.toggle_select = true;
-                } else if sheet_resp.clicked() {
+                } else if sheet_resp.clicked() && !rename_resp.clicked() {
                     if ctrl_held {
                         act.toggle_select = true;
                     } else {
@@ -4300,65 +4595,10 @@ fn draw_notebook_greeting_card(
                     )
                     .truncate(),
                 );
-                if let Some(ref hwr) = nb.hwr_preview {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("Notes: {}", truncate_label(hwr, 30)))
-                                .size(10.8)
-                                .italics()
-                                .color(Color32::from_rgb(88, 104, 94)),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(hwr);
-                }
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(format!("{MI_VISIBILITY} Inspect")).size(12.2),
-                                )
-                                .min_size(Vec2::new(72.0, 28.0)),
-                            )
-                            .clicked()
-                        {
-                            act.open = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(MI_EDIT).size(13.0))
-                                    .min_size(Vec2::new(28.0, 28.0)),
-                            )
-                            .on_hover_text("Rename notebook")
-                            .clicked()
-                        {
-                            act.rename = true;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("{MI_PDF} PDF…"))
-                                            .size(12.2)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(Color32::from_rgb(26, 102, 76))
-                                    .min_size(Vec2::new(92.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                act.export = true;
-                            }
-                        });
-                    });
-                });
             });
         });
 
-    if card_resp.response.clicked() && !act.toggle_select && !act.export && !act.rename {
+    if card_resp.response.clicked() && !act.toggle_select && !act.rename {
         if ctrl_held {
             act.toggle_select = true;
         } else {
@@ -4569,6 +4809,22 @@ fn to_egui_color(c: StrokeColor, opacity: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, a)
 }
 
+fn standalone_source_identity(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn notebook_is_from_kindle_source(notebook: &NotebookDocument) -> bool {
+    is_mtp_uri(&notebook.source_display_path)
+        || Path::new(&notebook.source_display_path)
+            .components()
+            .any(|component| {
+                component
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(".notebooks")
+            })
+}
+
 fn truncate_label(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -4622,10 +4878,132 @@ fn configure_scribe_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+fn notebook_display_page_indices(doc: &NotebookDocument) -> Vec<usize> {
+    if !doc.is_pdf_annotation {
+        return (0..doc.pages.len()).collect();
+    }
+
+    let mut annotated_pages: Vec<usize> = doc
+        .pages
+        .iter()
+        .enumerate()
+        .filter(|(_, page)| page.strokes.iter().any(|stroke| !stroke.points.is_empty()))
+        .map(|(page_idx, _)| page_idx)
+        .collect();
+
+    if annotated_pages.is_empty() && !doc.pages.is_empty() {
+        return vec![0];
+    }
+
+    annotated_pages.sort_by_key(|&page_idx| doc.pages[page_idx].page_number.max(1));
+    annotated_pages
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::NotebookDiagnostics;
+    use crate::model::{NotebookDiagnostics, StrokePoint};
+
+    fn make_page_display_test_doc(
+        is_pdf_annotation: bool,
+        page_count: usize,
+        annotated_pages: &[usize],
+    ) -> NotebookDocument {
+        let mut pages: Vec<NotebookPage> = (1..=page_count)
+            .map(|page_number| NotebookPage::empty_with_template(page_number, PaperTemplate::Blank))
+            .collect();
+        for &page_idx in annotated_pages {
+            if let Some(page) = pages.get_mut(page_idx) {
+                page.strokes.push(Stroke {
+                    tool: PenTool::Ballpoint,
+                    color: StrokeColor::BLACK,
+                    width: 1.0,
+                    opacity: None,
+                    width_factors: Vec::new(),
+                    points: vec![StrokePoint {
+                        x: 1.0,
+                        y: 1.0,
+                        pressure: 1.0,
+                    }],
+                });
+            }
+        }
+        NotebookDocument {
+            id: "display-test".to_string(),
+            book_id: None,
+            title: "Display test".to_string(),
+            folder_name: "display-test".to_string(),
+            is_pdf_annotation,
+            pdoc_id: is_pdf_annotation.then(|| "display-test".to_string()),
+            attached_pdf_path: None,
+            attached_pdf_name: None,
+            attached_pdf_remote_uri: None,
+            source_display_path: String::new(),
+            local_nbk_path: None,
+            template: PaperTemplate::Blank,
+            pages,
+            modified_label: String::new(),
+            modified_unix_secs: 0,
+            file_size_bytes: 0,
+            diagnostics: NotebookDiagnostics::default(),
+        }
+    }
+
+    #[test]
+    fn test_pdf_annotation_display_sorts_by_assigned_pdf_page_number() {
+        let mut doc = make_page_display_test_doc(true, 4, &[1, 2, 3]);
+        crate::nbk::swap_first_and_last_annotated_page_numbers(&mut doc.pages);
+        assert_eq!(doc.pages[0].page_number, 1);
+        assert_eq!(doc.pages[1].page_number, 4);
+        assert_eq!(doc.pages[2].page_number, 3);
+        assert_eq!(doc.pages[3].page_number, 2);
+        assert_eq!(notebook_display_page_indices(&doc), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn test_pdf_annotation_display_preserves_stored_page_order() {
+        let doc = make_page_display_test_doc(true, 4, &[1, 3]);
+        assert_eq!(notebook_display_page_indices(&doc), vec![1, 3]);
+    }
+
+    #[test]
+    fn test_pdf_annotation_keeps_page_order_when_first_page_has_strokes() {
+        let doc = make_page_display_test_doc(true, 4, &[0, 3]);
+        assert_eq!(notebook_display_page_indices(&doc), vec![0, 3]);
+    }
+
+    #[test]
+    fn test_pdf_annotation_display_falls_back_to_first_page_when_unmarked() {
+        let doc = make_page_display_test_doc(true, 4, &[]);
+        assert_eq!(notebook_display_page_indices(&doc), vec![0]);
+    }
+
+    #[test]
+    fn test_notebook_source_indicator_distinguishes_kindle_and_local_files() {
+        let mut notebook = make_page_display_test_doc(false, 1, &[]);
+        notebook.source_display_path =
+            "mtp:/Kindle Scribe/Internal Storage/.notebooks/id/nbk".to_string();
+        assert!(notebook_is_from_kindle_source(&notebook));
+
+        notebook.source_display_path = "/mnt/kindle/.notebooks/id/nbk".to_string();
+        assert!(notebook_is_from_kindle_source(&notebook));
+
+        notebook.source_display_path = "/home/user/Downloads/MyNotebook.data".to_string();
+        assert!(!notebook_is_from_kindle_source(&notebook));
+    }
+
+    #[test]
+    fn test_standalone_files_named_nbk_keep_distinct_source_identity() {
+        let first = standalone_source_identity(Path::new("/scribe/one/nbk"));
+        let second = standalone_source_identity(Path::new("/scribe/two/nbk"));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn test_standalone_display_keeps_all_pages() {
+        let doc = make_page_display_test_doc(false, 4, &[1, 3]);
+        assert_eq!(notebook_display_page_indices(&doc), vec![0, 1, 2, 3]);
+    }
 
     #[test]
     fn test_delete_notebook_from_storage_removes_folder_and_standalone_file() {
@@ -4649,7 +5027,6 @@ mod tests {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: nbk_file.display().to_string(),
             local_nbk_path: Some(nbk_file.clone()),
             template: PaperTemplate::Blank,
@@ -4675,7 +5052,6 @@ mod tests {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: standalone.display().to_string(),
             local_nbk_path: Some(standalone.clone()),
             template: PaperTemplate::Blank,
@@ -4730,7 +5106,6 @@ mod tests {
             attached_pdf_path: attached.map(PathBuf::from),
             attached_pdf_name: attached.map(|_| "Doc.pdf".to_string()),
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: String::new(),
             local_nbk_path: None,
             template: PaperTemplate::Blank,

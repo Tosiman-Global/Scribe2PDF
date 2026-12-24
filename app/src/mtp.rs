@@ -1491,7 +1491,6 @@ impl DiscoveredStub {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: self.source_display_path.clone(),
             local_nbk_path: match &self.load_target {
                 StubLoadTarget::LocalPath { path, .. } => Some(path.clone()),

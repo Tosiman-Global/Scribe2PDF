@@ -1529,6 +1529,7 @@ dependencies = [
  "rfd",
  "rusqlite",
  "windows",
+ "winit",
 ]
 
 [[package]]

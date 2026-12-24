@@ -21,6 +21,8 @@ pub mod yj_symbols;
 use std::path::PathBuf;
 
 use eframe::egui;
+#[cfg(target_os = "linux")]
+use winit::platform::x11::EventLoopBuilderExtX11;
 
 use crate::model::PaperTemplate;
 use crate::mtp::{discover_notebooks, DEFAULT_KINDLE_MTP_URI};
@@ -54,6 +56,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([860.0, 580.0]),
         ..Default::default()
+    };
+
+    #[cfg(target_os = "linux")]
+    let native_options = {
+        let mut native_options = native_options;
+        let wayland_available = std::env::var_os("WAYLAND_DISPLAY")
+            .or_else(|| std::env::var_os("WAYLAND_SOCKET"))
+            .is_some();
+        let xwayland_available = std::env::var("DISPLAY")
+            .map(|display| !display.is_empty())
+            .unwrap_or(false);
+        if wayland_available && xwayland_available {
+            // winit 0.30 does not provide external file-drop events on its Wayland backend.
+            // Use XWayland when available so egui can receive dropped-file events.
+            native_options.event_loop_builder = Some(Box::new(|event_loop_builder| {
+                event_loop_builder.with_x11();
+            }));
+        }
+        native_options
     };
 
     eframe::run_native(
@@ -245,7 +266,6 @@ mod tests {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: String::new(),
             local_nbk_path: None,
             template: PaperTemplate::Cornell,
@@ -396,7 +416,6 @@ mod tests {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: String::new(),
             local_nbk_path: None,
             template: PaperTemplate::RuledMedium,
@@ -467,7 +486,6 @@ mod tests {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: String::new(),
             local_nbk_path: None,
             template: PaperTemplate::SquareGrid,
@@ -553,7 +571,6 @@ mod tests {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: String::new(),
             local_nbk_path: None,
             template: PaperTemplate::RuledMedium,
@@ -641,8 +658,7 @@ mod tests {
                 attached_pdf_path: None,
                 attached_pdf_name: None,
                 attached_pdf_remote_uri: None,
-                hwr_preview: None,
-                source_display_path: String::new(),
+                    source_display_path: String::new(),
                 local_nbk_path: None,
                 template: PaperTemplate::Blank,
                 pages: page_vec,
@@ -714,9 +730,19 @@ mod tests {
 
         doc.is_pdf_annotation = true;
         doc.attached_pdf_path = Some(pdf_path.to_path_buf());
+        doc.pages[3].page_number = 1;
         let out_bytes =
             crate::pdf::render_notebook_pdf_bytes(&doc, PdfExportOptions::default()).unwrap();
         assert!(out_bytes.starts_with(b"%PDF-"));
+
+        let single_reassigned = crate::pdf::render_notebook_pdf_bytes_for_pages(
+            &doc,
+            PdfExportOptions::default(),
+            Some(&[3]),
+        )
+        .unwrap();
+        assert!(single_reassigned.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&single_reassigned).contains("/ScribeGS0"));
     }
 
     #[test]
@@ -859,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn test_extensionless_nbk_discovery_book_id_and_hwr() {
+    fn test_extensionless_nbk_discovery_and_book_id() {
         use std::path::Path;
         let examples_dir = Path::new("../nbkexamples");
         if !examples_dir.exists() {
@@ -903,10 +929,6 @@ mod tests {
         assert_eq!(
             verwante.book_id.as_deref(),
             Some("bI4EIKCJSouLG7LU5I6hAQ0")
-        );
-        assert!(
-            verwante.hwr_preview.is_some(),
-            "should extract HWR recognized first-page words"
         );
         assert!(!verwante.pages.is_empty());
         assert!(verwante.total_strokes() > 0);
@@ -1001,7 +1023,6 @@ mod tests {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: String::new(),
             local_nbk_path: None,
             template: PaperTemplate::RuledMedium,
@@ -1071,7 +1092,6 @@ mod tests {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: String::new(),
             local_nbk_path: None,
             template: PaperTemplate::RuledMedium,
@@ -1197,7 +1217,6 @@ mod tests {
             attached_pdf_path: None,
             attached_pdf_name: None,
             attached_pdf_remote_uri: None,
-            hwr_preview: None,
             source_display_path: String::new(),
             local_nbk_path: None,
             template: tpl,

@@ -438,7 +438,6 @@ pub struct NotebookDocument {
     pub attached_pdf_path: Option<PathBuf>,
     pub attached_pdf_name: Option<String>,
     pub attached_pdf_remote_uri: Option<String>,
-    pub hwr_preview: Option<String>,
     pub source_display_path: String,
     pub local_nbk_path: Option<PathBuf>,
     pub template: PaperTemplate,
